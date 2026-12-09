@@ -680,7 +680,7 @@ jobs:
 
     - name: Run Claude (read-only agent mode)
       id: claude
-      uses: anthropics/claude-code-action@b316733c35db57a22f891345e735bf74e2ed4ac8 # v1.0.291
+      uses: anthropics/claude-code-action@9f8ede8e419ef9c96137a6e6da7e943d25a08412 # v1.0.292
       with:
         anthropic_api_key: ${{ secrets.anthropic_api_key }}
         github_token:      ${{ secrets.GITHUB_TOKEN }}
