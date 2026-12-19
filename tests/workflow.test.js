@@ -415,3 +415,67 @@ test('telemetryremains fail-open and review jobs record usage without waiting on
     }
   }
 });
+
+// Exercise the actual posting script with in-memory artifacts and GitHub calls.
+async function runPost(comments, { policy = 'COMMENT_ONLY', reject = false } = {}) {
+  const script = extractScriptBlock(readWorkflow(), 'await github.rest.pulls.createReview(');
+  const files = {
+    'review.json': { body: 'Summary', event: 'REQUEST_CHANGES', comments },
+    '_prepare/review-anchors.json': {
+      'src/a.js': [{ right: [5, 8], left: [[6, 7]] }, { right: [20, 22], left: [] }],
+    },
+  };
+  const calls = {};
+  const github = { rest: {
+    pulls: { createReview: async data => {
+      calls.review = data;
+      if (reject) throw new Error('422');
+    } },
+    issues: { createComment: async data => { calls.fallback = data; } },
+  } };
+  const fn = new Function('require', 'process', 'context', 'github', 'core',
+    `return (async () => { ${script} })();`);
+  await fn(() => ({ readFileSync: name => JSON.stringify(files[name]) }),
+    { env: { PROVIDER: 'codex', REVIEW_EVENT: policy, PR_NUMBER: '42', HEAD_SHA: 'abc' } },
+    { repo: { owner: 'org', repo: 'repo' } }, github, { info() {}, warning() {} });
+  return calls;
+}
+
+test('post preserves valid inline findings and moves only missed locations into the review', async () => {
+  const path = 'src/a.js';
+  const { review, fallback } = await runPost([
+    { path, line: 5, side: null, start_line: null, start_side: null, body: 'Context' },
+    { path, line: 7, side: 'LEFT', start_line: 6, start_side: 'LEFT', body: 'Deleted' },
+    { path, line: 20, start_line: 8, body: 'Crosses hunks' },
+    { path, line: 20, side: 'LEFT', body: 'Wrong side' },
+    { path: 'constructor', line: 1, body: 'Unknown path' },
+  ]);
+  assert.equal(fallback, undefined);
+  assert.equal(review.event, 'COMMENT');
+  assert.equal(review.commit_id, 'abc');
+  assert.deepEqual(review.comments, [
+    { path, line: 5, side: 'RIGHT', body: 'Context' },
+    { path, line: 7, side: 'LEFT', start_line: 6, start_side: 'LEFT', body: 'Deleted' },
+  ]);
+  assert.match(review.body, /`src\/a.js` L20\n\nCrosses hunks/);
+  assert.match(review.body, /Wrong side/);
+  assert.match(review.body, /Unknown path/);
+  assert.doesNotMatch(review.body, /Context|Deleted/);
+});
+
+test('post retains the allowed event even when all findings are outside the diff', async () => {
+  const { review } = await runPost([{ path: 'src/a.js', line: 9, body: 'Off by one' }], { policy: 'ALL' });
+  assert.equal(review.event, 'REQUEST_CHANGES');
+  assert.deepEqual(review.comments, []);
+  assert.match(review.body, /Off by one/);
+});
+
+test('post keeps each finding exactly once if GitHub still rejects the review', async () => {
+  const { fallback } = await runPost([
+    { path: 'src/a.js', line: 8, body: 'On diff' },
+    { path: 'src/a.js', line: 9, body: 'Off diff' },
+  ], { reject: true });
+  assert.equal(fallback.issue_number, 42);
+  assert.equal(fallback.body.match(/On diff/g).length, 1);
+  assert.equal(fallback.body.match(/Off diff/g).length, 1);
+});
