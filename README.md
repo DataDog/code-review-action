@@ -211,9 +211,16 @@ gate ─► prepare ─► review_{provider} ─┬─► post
 | Job | GitHub permissions | What it does |
 |---|---|---|
 | `gate` | `contents: read`, `pull-requests: read` | Validates the trigger, authorizes the actor (on_demand), resolves PR SHAs. |
+| `prepare` | `contents: read`, `pull-requests: read` | Generates the diff, indexes reviewable lines and stages the review instructions. |
 | `review_*` | `contents: read`, `pull-requests: read` | Runs the AI with read-only tools. No write permissions. |
 | `post` | `contents: read`, `pull-requests: write` | Downloads the artifact, re-scans, posts the review. Never runs AI. |
 | `telemetry` | `contents: read`, `id-token: write` | Submits one batch of metrics using either the `datadog_api_key` secret or a key obtained via WIF when `datadog_org_uuid` is set. Never accesses PR/review content. `id-token: write` is only exercised when `datadog_org_uuid` is set. |
+
+### Inline review locations
+
+All three providers use the same location check. The required [Throng review-anchors action](https://github.com/Mattbusel/throng/tree/5cd3bd5c39087ef42d50b15b858e2b22bb413f13/actions/review-anchors) runs at a pinned commit in `prepare`. It reads the local diff and writes file paths and line ranges into the existing preparation artifact. It makes no model or network calls and needs no additional credentials. Organizations that restrict allowed actions must allow `Mattbusel/throng/actions/review-anchors`.
+
+After the second scan, `post` keeps comments within a diff hunk inline and includes out-of-diff findings in the review body with their original file and line. If GitHub still rejects the review, the workflow falls back to a single issue comment.
 
 ### Trust boundaries
 

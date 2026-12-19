@@ -607,6 +607,12 @@ jobs:
 
           fs.writeFileSync('_prepare/guidelines.md', result.guidelinesBody + '\n' + outputFormat);
 
+    - name: Index reviewable lines in the PR diff
+      uses: Mattbusel/throng/actions/review-anchors@5cd3bd5c39087ef42d50b15b858e2b22bb413f13
+      with:
+        diff: _prepare/diff.patch
+        output: _prepare/review-anchors.json
+
     - name: Upload prepare artifacts
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
@@ -1384,14 +1390,44 @@ jobs:
 
           const providerLabel = { claude: 'Claude', codex: 'Codex (OpenAI)', gemini: 'Gemini' }[provider] || provider;
           const header = `*AI review by ${providerLabel} - [workflow run](${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID})*`;
-          const body   = [header, '', review.body || ''].join('\n');
+          const parts = [header, '', review.body || ''];
+          const anchors = JSON.parse(fs.readFileSync('_prepare/review-anchors.json', 'utf8'));
 
-          // Strip null fields from each comment — Codex nullable schema outputs null
-          // for optional fields (side, start_line, start_side) that the GitHub API rejects.
-          const rawComments = Array.isArray(review.comments) ? review.comments : [];
-          const comments = rawComments.map(c =>
-            Object.fromEntries(Object.entries(c).filter(([, v]) => v !== null))
-          );
+          // A single bad location can make GitHub reject the entire review.
+          // Keep a range inline only when it fits on one side of one hunk.
+          function canAnchor({ path, side, line }, start, startSide) {
+            if (!Object.hasOwn(anchors, path)) return false;
+            if (side !== 'RIGHT' && side !== 'LEFT') return false;
+            if (startSide !== side || !Number.isInteger(start) || start > line) return false;
+            return anchors[path].some(({ right, left }) => {
+              const ranges = side === 'LEFT' ? left : [right];
+              return ranges.some(range => range && range[0] <= start && line <= range[1]);
+            });
+          }
+
+          function asText(c) {
+            const path = c.path.replaceAll('`', '\\u0060').replace(/[\r\n]/g, ' ');
+            return `\n---\n\`${path}\` L${c.line}\n\n${c.body}`;
+          }
+
+          const comments = [];
+          for (const { path, body, line, side, start_line, start_side } of review.comments) {
+            // Codex emits null for omitted optional fields. GitHub rejects nulls.
+            const c = { path, body, line, side: side ?? 'RIGHT' };
+            const start = start_line ?? line;
+            const startSide = start_side ?? c.side;
+            if (!canAnchor(c, start, startSide)) {
+              parts.push(asText(c));
+              continue;
+            }
+            if (start < line) {
+              c.start_line = start;
+              c.start_side = startSide;
+            }
+            comments.push(c);
+          }
+          const body = parts.join('\n');
+
           // Enforce review_event policy. COMMENT_ONLY prevents the bot from
           // blocking merges or satisfying branch-protection approval rules.
           const allowedEvents = ['COMMENT', 'REQUEST_CHANGES', 'APPROVE'];
@@ -1410,13 +1446,9 @@ jobs:
             });
             core.info(`Review posted: ${comments.length} comment(s), event=${event}`);
           } catch (err) {
-            // Inline comments may fail if model-generated line numbers fall outside
-            // the diff. Fall back to a plain issue comment so the review is not lost.
+            // GitHub may still reject a review, e.g. if its diff was truncated.
             core.warning(`createReview failed (${err.message}); falling back to issue comment`);
-            const fallback = [body];
-            for (const c of comments) {
-              fallback.push(`\n---\n\`${c.path}\` L${c.line}\n\n${c.body}`);
-            }
+            const fallback = [body, ...comments.map(asText)];
             await github.rest.issues.createComment({
               owner:        context.repo.owner,
               repo:         context.repo.repo,
